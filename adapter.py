@@ -105,9 +105,22 @@ EP_GET_BOT_QR = "/ilink/bot/get_bot_qrcode"
 EP_GET_QR_STATUS = "/ilink/bot/get_qrcode_status"
 QR_TIMEOUT_MS = 5000
 
+def _hermes_home() -> str:
+    """Hermes home for this profile — never guess from the process env alone.
+
+    ``HERMES_HOME`` is not guaranteed to be exported into a gateway child (a
+    multiplexed profile's adapter runs with the host's env), and ``~/.hermes`` is
+    the wrong directory in the container image, so ask core first.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+        return str(get_hermes_home())
+    except Exception:
+        return os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+
+
 def _accounts_dir() -> str:
-    hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
-    return os.path.join(hermes_home, "weixin", "accounts")
+    return os.path.join(_hermes_home(), "weixin", "accounts")
 
 def _generate_account_id() -> str:
     """Generate next available wechat-N account ID."""
@@ -141,34 +154,71 @@ def _save_account(account_id: str, token: str, base_url: str = "") -> str:
     return path
 
 def _list_accounts() -> list:
-    """List all accounts from disk."""
+    """List every account file on disk, whatever its name.
+
+    The official ``weixin`` login names accounts ``<bot-id>@im.bot.json`` while
+    this plugin's own QR flow names them ``wechat-N.json``; both are valid, and
+    ``*.context-tokens.json`` / ``*.sync.json`` are sidecars, not accounts.
+    """
     accounts_dir = _accounts_dir()
     accounts = []
-    if os.path.isdir(accounts_dir):
-        for f in sorted(os.listdir(accounts_dir)):
-            # Only match actual account files: wechat-N.json
-            if f.endswith(".json") and f.startswith("wechat-") and not "." in f[:-5]:
-                account_id = f.replace(".json", "")
-                path = os.path.join(accounts_dir, f)
-                try:
-                    with open(path) as fh:
-                        data = json.load(fh)
-                    accounts.append({
-                        "id": account_id,
-                        "token": data.get("token", ""),
-                        "base_url": data.get("base_url", ""),
-                    })
-                except Exception:
-                    accounts.append({"id": account_id, "token": "???", "base_url": ""})
+    if not os.path.isdir(accounts_dir):
+        return accounts
+    for f in sorted(os.listdir(accounts_dir)):
+        if not f.endswith(".json") or f == "account_counter.json":
+            continue
+        if f.endswith((".context-tokens.json", ".sync.json")):
+            continue
+        account_id = f[: -len(".json")]
+        if "." in account_id and not account_id.endswith(("@im.bot", "@im.wechat")):
+            # unknown sidecar shape — keep it out of the account list
+            continue
+        path = os.path.join(accounts_dir, f)
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except Exception:
+            accounts.append({"id": account_id, "token": "???", "base_url": ""})
+            continue
+        if not isinstance(data, dict) or not str(data.get("token") or "").strip():
+            continue
+        accounts.append({
+            "id": account_id,
+            "token": str(data.get("token") or ""),
+            "user_id": str(data.get("user_id") or ""),
+            "base_url": str(data.get("base_url") or ""),
+        })
     return accounts
 
 # ── Pending QR management ──
 # When /wechat-login is called from WebUI, the QR data is saved to disk.
 # The gateway process polls this file and completes the login when confirmed.
 
+def _render_qr_png(qr_link: str, *, name: str = "wechat-login") -> Optional[str]:
+    """Render the login link as a scannable PNG under ``<home>/weixin/qr/``.
+
+    ``qrcode_img_content`` is the liteapp URL WeChat actually scans — a chat
+    channel can't scan a URL out of text, so the caller attaches the PNG.
+    """
+    if not qr_link:
+        return None
+    try:
+        import qrcode
+    except ImportError:
+        return None
+    try:
+        qr_dir = os.path.join(_hermes_home(), "weixin", "qr")
+        os.makedirs(qr_dir, exist_ok=True)
+        path = os.path.join(qr_dir, f"{name}-{int(time.time())}.png")
+        img = qrcode.make(qr_link)
+        img.save(path)
+        return path
+    except Exception:
+        return None
+
+
 def _pending_qr_file() -> str:
-    hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
-    return os.path.join(hermes_home, "weixin", "pending_qr.json")
+    return os.path.join(_hermes_home(), "weixin", "pending_qr.json")
 
 def _save_pending_qr(qrcode_value: str, qr_link: str) -> None:
     """Save pending QR for gateway to poll."""
@@ -232,6 +282,13 @@ def register(ctx):
     # ── Fix platform identity: set self.platform after __init__ ──
     from gateway.config import Platform
 
+    # Hermes 1.0.0 has no Platform.WEIXIN member; resolve the dynamic platform
+    # name before the adapter __init__ calls Platform("weixin_multi").
+    try:
+        Platform("weixin_multi")
+    except ValueError:
+        Platform._add_pseudo_member("weixin_multi")
+
     _orig_init = WeixinMultiAdapter.__init__
 
     def _patched_init(self, config, **kwargs):
@@ -292,15 +349,15 @@ def register(ctx):
 
                 # Store pending QR for gateway to poll
                 _save_pending_qr(qrcode_value, qr_link)
+                qr_png = _render_qr_png(qr_link)
 
                 return (
                     f"📱 微信扫码登录\n\n"
-                    f"请用微信扫描：\n"
-                    f"{qr_link}\n\n"
+                    + (f"二维码图片：{qr_png}\n\n" if qr_png else "")
+                    + f"扫码地址（用微信打开）：\n{qr_link}\n\n"
                     f"⏳ 二维码5分钟内有效\n\n"
-                    f"扫码后手机上点「确认」即可完成登录。\n"
-                    f"用 /wechat-list 查看账号状态。\n\n"
-                    f"💡 提示：如果输入 /wechat-login 后无反应，请刷新 WebUI 页面重试。"
+                    f"扫码后手机上点「确认」即可完成登录，账号会自动上线，无需重启。\n"
+                    f"用 /wechat-list 查看账号状态。"
                 )
         except Exception as e:
             return f"❌ 获取二维码失败: {e}"

@@ -1324,7 +1324,7 @@ class WeixinMultiAdapter(BasePlatformAdapter):
         return WEIXIN_CDN_BASE_URL
 
     def __init__(self, config: PlatformConfig):
-        super().__init__(config, Platform.WEIXIN)
+        super().__init__(config, Platform("weixin_multi"))
         extra = config.extra or {}
         hermes_home = str(get_hermes_home())
         self._hermes_home = hermes_home
@@ -1373,24 +1373,34 @@ class WeixinMultiAdapter(BasePlatformAdapter):
         self._acquired_locks: List[str] = []
 
         # 1. First, scan the account files directory for all persisted accounts
+        _exclude_accounts = {
+            str(x).strip() for x in (extra.get("exclude_accounts") or []) if str(x).strip()
+        }
         account_dir = _account_dir(hermes_home)
         if account_dir.exists():
             for f in sorted(account_dir.iterdir()):
-                if f.suffix == ".json" and f.stem != "account_counter":
-                    try:
-                        data = json.loads(f.read_text(encoding="utf-8"))
-                        token = str(data.get("token") or "").strip()
-                        if token:
-                            acc_id = f.stem
-                            base_url = str(data.get("base_url") or ILINK_BASE_URL).strip().rstrip("/")
-                            self._accounts[acc_id] = {
-                                "token": token,
-                                "base_url": base_url,
-                                "cdn_base_url": WEIXIN_CDN_BASE_URL,
-                            }
-                            self._token_store.restore(acc_id)
-                    except (json.JSONDecodeError, IOError):
-                        continue
+                # ``<acct>.context-tokens.json`` / ``<acct>.sync.json`` are per-account
+                # sidecars written next to the credential file — never accounts.
+                if f.suffix != ".json" or f.stem == "account_counter":
+                    continue
+                if f.name.endswith((".context-tokens.json", ".sync.json")):
+                    continue
+                if f.stem in _exclude_accounts:
+                    continue
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    token = str(data.get("token") or "").strip()
+                    if token:
+                        acc_id = f.stem
+                        base_url = str(data.get("base_url") or ILINK_BASE_URL).strip().rstrip("/")
+                        self._accounts[acc_id] = {
+                            "token": token,
+                            "base_url": base_url,
+                            "cdn_base_url": WEIXIN_CDN_BASE_URL,
+                        }
+                        self._token_store.restore(acc_id)
+                except (json.JSONDecodeError, IOError):
+                    continue
 
         # 2. Then parse accounts from extra.accounts (config.yaml) - these override file-based accounts
         accounts_config = extra.get("accounts", {})
@@ -1398,6 +1408,8 @@ class WeixinMultiAdapter(BasePlatformAdapter):
             for acc_id, acc_data in accounts_config.items():
                 acc_id = str(acc_id).strip()
                 if not acc_id:
+                    continue
+                if acc_id in _exclude_accounts:
                     continue
                 token = str(acc_data.get("token") or acc_data.get("access_token") or "").strip()
                 base_url = str(acc_data.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
@@ -1537,9 +1549,15 @@ class WeixinMultiAdapter(BasePlatformAdapter):
 
     async def _poll_pending_qr(self) -> None:
         """Background task: check for pending QR logins from WebUI and complete them."""
-        hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
+        try:
+            from hermes_constants import get_hermes_home
+            hermes_home = str(get_hermes_home())
+        except Exception:
+            hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
         pending_file = os.path.join(hermes_home, "weixin", "pending_qr.json")
         session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector())
+        status_base = ILINK_BASE_URL
+        last_qrcode = ""
         
         try:
             while True:
@@ -1553,13 +1571,17 @@ class WeixinMultiAdapter(BasePlatformAdapter):
                     
                     qrcode_value = pending.get("qrcode", "")
                     created_at = pending.get("created_at", 0)
+
+                    if qrcode_value != last_qrcode:
+                        status_base = ILINK_BASE_URL
+                        last_qrcode = qrcode_value
                     
                     if time.time() - created_at > 300:
                         os.remove(pending_file)
                         await asyncio.sleep(5)
                         continue
                     
-                    status_url = f"{ILINK_BASE_URL}/{EP_GET_QR_STATUS}?qrcode={qrcode_value}"
+                    status_url = f"{status_base}/{EP_GET_QR_STATUS}?qrcode={qrcode_value}"
                     timeout = aiohttp.ClientTimeout(total=QR_TIMEOUT_MS / 1000)
                     async with session.get(status_url, timeout=timeout) as resp:
                         status_resp = await resp.json(content_type=None)
@@ -1569,22 +1591,31 @@ class WeixinMultiAdapter(BasePlatformAdapter):
                     if status == "confirmed":
                         token_new = str(status_resp.get("bot_token") or "")
                         base_url_new = str(status_resp.get("baseurl") or ILINK_BASE_URL)
-                        
+                        bot_id = str(status_resp.get("ilink_bot_id") or "").strip()
+                        user_id_new = str(status_resp.get("ilink_user_id") or "").strip()
+
                         if token_new:
                             accounts_dir = os.path.join(hermes_home, "weixin", "accounts")
                             os.makedirs(accounts_dir, exist_ok=True)
                             existing = {f.replace(".json", "") for f in os.listdir(accounts_dir) if f.endswith(".json")}
-                            n = 1
-                            while f"wechat-{n}" in existing:
-                                n += 1
-                            acct_id = f"wechat-{n}"
-                            
+                            # Prefer iLink's own bot id (``<id>@im.bot``) so the account file matches the
+                            # one ``hermes gateway setup`` would write and re-logins update in place
+                            # instead of piling up wechat-N aliases for the same bot.
+                            if bot_id:
+                                acct_id = bot_id
+                            else:
+                                n = 1
+                                while f"wechat-{n}" in existing:
+                                    n += 1
+                                acct_id = f"wechat-{n}"
+
                             account_file = os.path.join(accounts_dir, f"{acct_id}.json")
                             with open(account_file, "w") as f:
                                 json.dump({
                                     "token": token_new,
                                     "base_url": base_url_new,
                                     "cdn_base_url": WEIXIN_CDN_BASE_URL,
+                                    **({"user_id": user_id_new} if user_id_new else {}),
                                     "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                 }, f, indent=2)
                             
@@ -1617,7 +1648,16 @@ class WeixinMultiAdapter(BasePlatformAdapter):
                         
                         os.remove(pending_file)
                     
-                    elif status in ("wait", "scaned", "scaned_but_redirect"):
+                    elif status == "scaned_but_redirect":
+                        # iLink pins the finished login to a different host; keep polling there so the
+                        # scan isn't silently dropped (it never reaches "confirmed" on the old host).
+                        redirect_host = str(status_resp.get("redirect_host") or "").strip()
+                        if redirect_host:
+                            status_base = f"https://{redirect_host}"
+                            logger.info("pending QR: redirecting status poll to %s", redirect_host)
+                        await asyncio.sleep(2)
+
+                    elif status in ("wait", "scaned"):
                         await asyncio.sleep(3)
                     
                     elif status == "expired":
