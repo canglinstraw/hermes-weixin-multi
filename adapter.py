@@ -307,6 +307,12 @@ def register(ctx):
         required_env=[],
         install_hint="pip install aiohttp cryptography",
         env_enablement_fn=_env_enablement,
+        # Core authorizes every inbound sender before the adapter sees it. Without these two
+        # the registry has no allowlist for this platform and every DM is rejected with
+        # "Unauthorized user: ...@im.wechat".
+        allowed_users_env="WEIXIN_MULTI_ALLOWED_USERS",
+        allow_all_env="WEIXIN_MULTI_ALLOW_ALL_USERS",
+        group_allowed_chats_env="WEIXIN_MULTI_GROUP_ALLOWED_CHATS",
     )
 
     # ── Register global slash commands ──

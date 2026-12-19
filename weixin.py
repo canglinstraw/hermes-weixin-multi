@@ -1344,14 +1344,24 @@ class WeixinMultiAdapter(BasePlatformAdapter):
             extra.get("send_chunk_retry_delay_seconds")
             or os.getenv("WEIXIN_SEND_CHUNK_RETRY_DELAY_SECONDS", "1.0")
         )
-        self._dm_policy = str(extra.get("dm_policy") or os.getenv("WEIXIN_DM_POLICY", "open")).strip().lower()
-        self._group_policy = str(extra.get("group_policy") or os.getenv("WEIXIN_GROUP_POLICY", "disabled")).strip().lower()
+        self._dm_policy = str(
+            extra.get("dm_policy") or os.getenv("WEIXIN_MULTI_DM_POLICY") or os.getenv("WEIXIN_DM_POLICY", "open")
+        ).strip().lower()
+        self._group_policy = str(
+            extra.get("group_policy") or os.getenv("WEIXIN_MULTI_GROUP_POLICY") or os.getenv("WEIXIN_GROUP_POLICY", "disabled")
+        ).strip().lower()
         allow_from = extra.get("allow_from")
         if allow_from is None:
-            allow_from = os.getenv("WEIXIN_ALLOWED_USERS", "")
+            # WEIXIN_MULTI_* is the name core authorizes against (PlatformEntry.allowed_users_env);
+            # fall back to the plain WEIXIN_* name a migrated single-account install already has.
+            allow_from = os.getenv("WEIXIN_MULTI_ALLOWED_USERS") or os.getenv("WEIXIN_ALLOWED_USERS", "")
         group_allow_from = extra.get("group_allow_from")
         if group_allow_from is None:
-            group_allow_from = os.getenv("WEIXIN_GROUP_ALLOWED_USERS", "")
+            group_allow_from = (
+                os.getenv("WEIXIN_MULTI_GROUP_ALLOWED_CHATS")
+                or os.getenv("WEIXIN_MULTI_GROUP_ALLOWED_USERS")
+                or os.getenv("WEIXIN_GROUP_ALLOWED_USERS", "")
+            )
         self._allow_from = self._coerce_list(allow_from)
         self._group_allow_from = self._coerce_list(group_allow_from)
         self._split_multiline_messages = _coerce_bool(
